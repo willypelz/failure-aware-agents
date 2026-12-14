@@ -1,0 +1,6 @@
+# Manuscript drafts
+*.docx
+
+# IDE and OS files
+.idea/
+.DS_Store
