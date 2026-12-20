@@ -86,3 +86,82 @@ the alternative to an API key. If Claude Code warns that its own `/login` is
 expiring, run `/login` first, or it may switch to that Console sign-in and bill
 it.
 
+## Running
+
+```bash
+# 1. offline tests (no network)
+.venv/bin/python -m unittest discover -s tests -v
+
+# 2. free plumbing check on the mock backend
+.venv/bin/python run_experiment.py --backend mock --preset pilot
+
+# 3. episode counts and a rough price, no API calls
+.venv/bin/python run_experiment.py --backend claude --preset pilot --estimate
+
+# 4. a real, capped run; start with smoke to measure the actual cost per episode
+.venv/bin/python run_experiment.py --backend claude --preset smoke --max-cost 20
+.venv/bin/python analyze.py runs/claude-opus-5-5
+```
+
+Presets: `smoke` (1 seed, 2 conditions, 15 tasks), `pilot` (2 seeds, 5
+conditions, 40 tasks), `full` (5 seeds, every condition, 100 tasks, drift).
+`--conditions`, `--seeds`, `--n-train`, `--drift-at`, `--k-validate`,
+`--model` and `--effort` override them. `--max-cost` stops a run cleanly once
+its estimated spend passes the cap. The run is then marked incomplete in
+`summary.json` and `results.md`.
+
+The default model is `claude-opus-5-5` at effort `medium`, used for both the
+agent and the learning layer.
+
+### Running on OpenAI models
+
+```bash
+.venv/bin/python run_experiment.py --backend openai --model <model-id> \
+    --price <input>,<output>,<cached_input> --preset smoke --max-cost 20
+```
+
+- `--model` is required, because the harness doesn't assume which OpenAI model
+  is current.
+- `--price` takes the model's current USD prices per million tokens. Without
+  it, tokens are still logged but cost is unknown, and `--max-cost` is
+  refused.
+- `--reasoning-effort low|medium|high|...` is sent only when you give it.
+  Models without reasoning reject it.
+- Results go to `runs/<model-id>/`, so Claude and OpenAI runs sit side by side.
+  Run `analyze.py` on each folder.
+
+Both providers get word-for-word the same system prompt, task message, tools,
+learning-layer prompts and JSON schemas (see the shared functions at the top
+of `fawcl/backends.py`). The agent and the learning layer always use the same
+provider within a run. What can't be matched exactly is saved in each run's
+`config.json` under `backend`:
+
+| | Claude | OpenAI |
+|---|---|---|
+| API | Messages | Chat Completions |
+| Reasoning depth | `output_config.effort` (thinking always on for Opus 5.5) | `reasoning_effort`, optional |
+| Structured output | `output_config.format` json_schema | `response_format` json_schema, `strict: true` |
+| Prompt caching | `cache_control` (automatic) | automatic |
+| Tool errors | `is_error: true` on the result | error text only (`E_PATH: ...`, `ENOENT: ...`) |
+
+Cost accounting counts cached input separately for both providers. The `--estimate` figures are very rough: about
+$15 for smoke, $150 for pilot, and about $3,000 for full on Opus. Replace them
+with the measured cost from a smoke run.
+
+### The mock backend is not evidence
+
+`--backend mock` is a rule-based stand-in that reacts to keywords in lessons.
+It exists so you can test the whole pipeline for free. It was built to respond
+to lessons, so its numbers say nothing about the paper's claims. `analyze.py`
+labels mock results as such.
+
+## Outputs (per `runs/<model>/<condition>/seed<k>/`)
+
+- `episodes.jsonl`: every episode: phase (train / test / regress / validate), outcome, the lessons injected, and the full tool trace
+- `events.jsonl`: lessons stored, discarded and retired, contradictions, drift, checkpoints, API errors
+- `episodic.jsonl`: the episodic store (failed training episodes)
+- `memory.json`: final semantic memory, with each lesson's signals, provenance and history
+- `summary.json`: the §10.3 metrics and the cost broken down by role
+- `validation.jsonl`: every validation and counterfactual episode, with the candidate lesson and full trace, so a rejected lesson can be audited
+- `analyze.py` writes `results.md` and `results.csv` across seeds
+
