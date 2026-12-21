@@ -166,3 +166,60 @@ labels mock results as such.
 - `validation.jsonl`: every validation and counterfactual episode, with the candidate lesson and full trace, so a rejected lesson can be audited
 - `analyze.py` writes `results.md` and `results.csv` across seeds
 
+## Where the code departs from the paper, and why
+
+These were decisions I had to make to get running code. Several are worth
+writing back into the paper.
+
+1. **Validation uses lift, not raw held-out success.** Each candidate is run on
+   *k* similar held-out tasks, both with and without it. In early runs, raw
+   held-out success let useless lessons through, because the other lessons
+   already in context made the task pass anyway. `require_lift=True` discards
+   a candidate unless success with it beats success without it. Set it to
+   `False` to use only the paper's composite score.
+2. **Weights and thresholds are placeholders**: equal weights, τ = (0.35, 0.55,
+   0.75). With equal weights, recency and source reliability alone push a
+   lesson with no effect to about 0.5, which is above τ1. Every raw signal is
+   logged, so the weights can be fitted afterwards (see §8.2). `analyze.py`
+   reports Spearman ρ between confidence when a lesson was stored and how
+   reliable it later proved.
+3. **The drift penalty is targeted.** A lesson is marked as drifted only when a
+   failure after an environment change implicates it. Penalizing every older
+   lesson after any change demoted lessons that were still correct.
+4. **"Low-stakes" is defined by task family.** `cleanup` and `deploy` are high
+   stakes. Provisional lessons are never shown on high-stakes tasks (§8.3).
+5. **Simulated human review.** The reviewer is consulted for spec/intent
+   failures, low-confidence diagnoses (below 0.5) and near misses. Its detailed
+   explanation (`Outcome.detail`) goes to both the diagnosis step and the
+   lesson writer. Near misses were added, and the explanation was passed to the
+   lesson writer, after the gpt-4.1 pilot. Without them, deploy lessons
+   described only the step the agent missed, and agents following them dropped
+   steps they had done right. Contradictions are settled by re-testing both
+   lessons. All of these count toward `human_reviews`. Turn this off with
+   `fawcl-no-human`.
+6. **Retrieval is BM25, not embeddings.** It's deterministic and needs no
+   second API. Replace `memory.BM25` to match Voyager and ExpeL.
+7. **Counterfactual re-execution re-runs the whole task** with the candidate
+   lesson rather than resuming from a mid-episode checkpoint.
+8. **Server-side refusal fallbacks are off on purpose.** A silent switch to
+   another model would confound the comparison. Refusals (and OpenAI content
+   filter stops) are logged instead.
+9. **Not implemented:** multi-agent coordination failures (§3.5), adversarial
+   or poisoned failure signals (§12.2), the fine-tuned upper bound, and
+   leave-one-out regression checks inside Audit (Audit relies on attribution
+   naming the lessons that misled the agent).
+
+### Trap difficulty (calibrated on gpt-4.1, 2026-12-20)
+
+Every trap is described in the workspace docs, so a careful agent can avoid it.
+The first versions of `deploy` and `summary` never tripped gpt-4.1, so those two
+families could show no learning. Both were made harder, then probed on 6 tasks
+each, with and without the correct lesson:
+
+| Family | Failures without lesson | Failures with lesson |
+|---|---|---|
+| deploy (canary stage) | 5/6 | 0/6 |
+| summary (two sentences, four required facts) | 6/6 | 0/6 |
+
+Recheck this for each new model: a trap a model never falls into measures
+nothing, and one it can't solve even with the lesson measures nothing either.
