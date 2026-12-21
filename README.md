@@ -48,10 +48,23 @@ Audit stage has to notice and retire it.
 | `baseline` | no memory |
 | `reflexion` | a free-text reflection after each failure, top-k retrieval, no validation (an *adaptation* of Reflexion to a task stream) |
 | `expel` | abstracted insights, no validation, **all** injected into every prompt (an adaptation of ExpeL's concatenation) |
+| `reflexion-review`, `expel-review` | the same, but also given the reviewer's explanation (`Outcome.detail`) on every failure |
 | `fawcl` | the full loop |
 | `fawcl-no-{attribute,validate,consolidate,retrieval,audit,human}` | the full loop with one stage removed (§12.1) |
 
 The fine-tuned upper bound (§10.1 d) isn't implemented.
+
+**Comparing against the baselines fairly.** `fawcl` consults a simulated
+reviewer, whose explanation says exactly what was wrong (the missing summary
+facts, the skipped deploy step). Plain `reflexion` and `expel` only see the
+coarse evaluator feedback. On the gpt-4.1 pilot most of `fawcl`'s lead came
+from that: 0.95 test success with the reviewer, 0.50 without
+(`fawcl-no-human`). The `-review` variants give the baselines the reviewer's
+explanation on *every* failure, which is more reviewer input than `fawcl`
+gets (only spec/intent, low-confidence and near-miss failures). Compare
+`fawcl` with the `-review` variants, and `fawcl-no-human` with the plain ones.
+`human_reviews` in `summary.json` counts how often each condition used the
+reviewer.
 
 ## Setup
 
@@ -108,7 +121,30 @@ conditions, 40 tasks), `full` (5 seeds, every condition, 100 tasks, drift).
 `--conditions`, `--seeds`, `--n-train`, `--drift-at`, `--k-validate`,
 `--model` and `--effort` override them. `--max-cost` stops a run cleanly once
 its estimated spend passes the cap. The run is then marked incomplete in
-`summary.json` and `results.md`.
+`summary.json` and `results.md`. `--total-budget` caps the whole command,
+shared across every condition and seed.
+
+Safeguards against paying twice or for nothing:
+
+- **Pre-flight call.** Before a real run, one tiny API call checks the key,
+  the model and the balance. If it fails, the command prints why and stops
+  before creating any run folder.
+- **Finished runs are reused.** A run whose folder already holds a complete
+  result made with the same settings and the same code is skipped at no cost.
+  "Same code" means the behavior files (`env.py`, `loop.py`, `memory.py`,
+  `backends.py`, `openai_backend.py`, `runner.py`) are unchanged. Editing the
+  analysis or the estimator doesn't invalidate anything. `--rerun` forces a
+  fresh run.
+- **Nothing is mixed or deleted.** A run folder that's unfinished, or was made
+  with other settings or code, is moved to `superseded/` before the new run
+  starts. `analyze.py` ignores it.
+- **Out of credit stops the run** at the first refused call, rather than
+  logging every later episode as an error.
+
+Runs made before these safeguards (the 2026-12 pilots) carry no code
+fingerprint, so they're never reused automatically. To add conditions next to
+them, list only the new conditions and seeds in the command, or the old runs
+will be moved aside and paid for again.
 
 The default model is `claude-opus-5-5` at effort `medium`, used for both the
 agent and the learning layer.

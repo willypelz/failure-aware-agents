@@ -200,6 +200,32 @@ class MockLoopTests(unittest.TestCase):
                 self.assertEqual(len(s["checkpoints"]), 3, c)
             self.assertEqual(json.loads((Path(d) / "baseline" / "memory.json").read_text()), [])
 
+    def test_reviewer_reaches_baselines_only_in_review_variants(self):
+        from fawcl.backends import MockBackend
+        seen = []
+
+        class Spy(MockBackend):
+            def reflect(self, task, trace, outcome, human_detail=None):
+                seen.append(("reflect", human_detail))
+                return super().reflect(task, trace, outcome, human_detail)
+
+            def abstract(self, task, trace, outcome, attribution, human_detail=None):
+                seen.append(("abstract", human_detail))
+                return super().abstract(task, trace, outcome, attribution, human_detail)
+
+        cfg = RunConfig(n_train=12, eval_every=12, test_per_family=1, regress_per_family=1,
+                        val_per_family=2, audit_every=6, settings=LoopSettings(k_validate=1))
+        with tempfile.TemporaryDirectory() as d:
+            for c, given in (("reflexion", False), ("expel", False),
+                             ("reflexion-review", True), ("expel-review", True)):
+                seen.clear()
+                ledger = Ledger("mock")
+                s = run_one(c, 0, Spy(ledger, seed=0), ledger, cfg, Path(d) / c)
+                self.assertTrue(seen, c)
+                self.assertEqual(all(h for _, h in seen), given, c)
+                self.assertEqual(any(h for _, h in seen), given, c)
+                self.assertEqual(s["learner_counts"]["human_reviews"] == len(seen), given, c)
+
 
 # ------------------------------------------------------------- Claude backend, no network
 
@@ -383,3 +409,160 @@ class OpenAIBackendTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------- end to end through the real backend classes
+
+def _fill(schema: dict):
+    """A minimal valid instance of a JSON schema (enough for the learning-layer schemas)."""
+    t = schema.get("type")
+    if "enum" in schema:
+        return schema["enum"][0]
+    if t == "object":
+        return {k: _fill(v) for k, v in schema.get("properties", {}).items()}
+    if t == "array":
+        return []
+    if t == "number":
+        return 0.4                      # below 0.5, so the reviewer path runs too
+    if t == "integer":
+        return 1
+    return "Read the workspace docs and follow the documented procedure."
+
+
+class ScriptedOpenAI:
+    """Answers like the API: agent turns look around once and then submit; JSON calls fit their schema."""
+    def __init__(self, fail_after=None, error=None):
+        self.n, self.fail_after, self.error = 0, fail_after, error
+        self.chat = type("Chat", (), {})()
+        self.chat.completions = self
+
+    def create(self, **kw):
+        self.n += 1
+        if self.fail_after is not None and self.n > self.fail_after:
+            raise self.error
+        if "tools" in kw:
+            if not any(m.get("role") == "tool" for m in kw["messages"]):
+                return _chat({"content": None, "tool_calls": [_tc(f"c{self.n}", "list_dir",
+                                                                 {"path": "/workspace/docs"})]}, "tool_calls")
+            return _chat({"content": None, "tool_calls": [_tc(f"c{self.n}", "submit", {"answer": "done"})]},
+                         "tool_calls")
+        if "response_format" in kw:
+            schema = kw["response_format"]["json_schema"]["schema"]
+            return _chat({"content": json.dumps(_fill(schema))}, "stop")
+        return _chat({"content": "I should read the docs first next time."}, "stop")
+
+
+class ScriptedClaude:
+    def __init__(self):
+        self.n = 0
+        self.messages = self
+
+    def create(self, **kw):
+        self.n += 1
+        if "tools" in kw:
+            done_once = any(isinstance(m["content"], list) and m["role"] == "user" for m in kw["messages"])
+            name, args = ("submit", {"answer": "done"}) if done_once else ("list_dir", {"path": "/workspace/docs"})
+            return _msg([{"type": "tool_use", "id": f"t{self.n}", "name": name, "input": args}], "tool_use")
+        fmt = kw.get("output_config", {}).get("format")
+        text = json.dumps(_fill(fmt["schema"])) if fmt else "I should read the docs first next time."
+        return _msg([{"type": "text", "text": text}], "end_turn")
+
+
+@unittest.skipUnless(__import__("importlib").util.find_spec("openai") and
+                     __import__("importlib").util.find_spec("anthropic"), "SDKs not installed")
+class EndToEndTests(unittest.TestCase):
+    """Every condition through the real OpenAI and Claude backend code, with a scripted API."""
+    CFG = dict(n_train=10, eval_every=10, test_per_family=1, regress_per_family=1, val_per_family=2,
+               audit_every=5, drift_at=0.5)
+
+    def setUp(self):
+        os.environ.setdefault("OPENAI_API_KEY", "test-key-not-used")
+        os.environ.setdefault("ANTHROPIC_API_KEY", "test-key-not-used")
+
+    def _backend(self, kind, ledger, client=None):
+        if kind == "openai":
+            from fawcl.openai_backend import OpenAIBackend
+            b = OpenAIBackend(ledger, model="test-model")
+            b.client = client or ScriptedOpenAI()
+        else:
+            from fawcl.backends import ClaudeBackend
+            b = ClaudeBackend(ledger)
+            b.client = client or ScriptedClaude()
+        return b
+
+    def test_every_condition_on_both_backends(self):
+        cfg = RunConfig(**self.CFG, settings=LoopSettings(k_validate=1))
+        with tempfile.TemporaryDirectory() as d:
+            for kind in ("openai", "claude"):
+                for c, cond in CONDITIONS.items():
+                    ledger = Ledger("test-model", prices=(1.0, 4.0, 0.1))
+                    out = Path(d) / kind / c
+                    s = run_one(c, 0, self._backend(kind, ledger), ledger, cfg, out)
+                    label = f"{kind}/{c}"
+                    self.assertEqual(s["status"], "complete", label)
+                    self.assertGreater(s["cost"]["estimated_cost_usd"], 0, label)
+                    self.assertEqual(s["n_errored"], 0, label)
+                    for f in ("config.json", "summary.json", "memory.json", "episodes.jsonl", "events.jsonl"):
+                        self.assertTrue((out / f).exists(), f"{label}: {f}")
+                    reviews = s["learner_counts"]["human_reviews"]
+                    if c in ("reflexion", "expel", "baseline", "fawcl-no-human"):
+                        self.assertEqual(reviews, 0, label)
+                    elif c in ("reflexion-review", "expel-review", "fawcl"):
+                        self.assertGreater(reviews, 0, label)
+                    if cond.mode == "fawcl" and cond.validate:
+                        self.assertTrue((out / "validation.jsonl").read_text().strip(), label)
+                    drift = [json.loads(l) for l in (out / "events.jsonl").read_text().splitlines()
+                             if '"kind": "drift"' in l]
+                    self.assertEqual(len(drift), 1, label)
+
+    def test_budget_stop_and_out_of_credit(self):
+        import httpx2 as httpx
+        import openai
+        cfg = RunConfig(**self.CFG, settings=LoopSettings(k_validate=1))
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger("test-model", max_cost=0.01, prices=(1.0, 4.0, 0.1))
+            s = run_one("fawcl", 0, self._backend("openai", ledger), ledger, cfg, Path(d) / "budget")
+            self.assertTrue(s["status"].startswith("stopped"), s["status"])
+            self.assertLess(s["cost"]["estimated_cost_usd"], 0.0115)       # at most one episode over
+
+            req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+            body = {"message": "You have no credits remaining.", "type": "insufficient_quota",
+                    "code": "insufficient_quota"}
+            err = openai.RateLimitError("You have no credits remaining.",
+                                        response=httpx.Response(429, request=req, json={"error": body}), body=body)
+            ledger = Ledger("test-model", prices=(1.0, 4.0, 0.1))
+            client = ScriptedOpenAI(fail_after=30, error=err)
+            with self.assertRaises(openai.RateLimitError):
+                run_one("fawcl", 0, self._backend("openai", ledger, client), ledger, cfg, Path(d) / "credit")
+            self.assertEqual(client.n, 31)                                   # stopped at the first refusal
+            self.assertFalse((Path(d) / "credit" / "summary.json").exists())
+
+    def test_preflight(self):
+        import httpx2 as httpx
+        import openai
+        for kind in ("openai", "claude"):
+            self._backend(kind, Ledger("test-model")).preflight()               # a working API: no error
+        req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        err = openai.RateLimitError("You have no credits remaining.", response=httpx.Response(429, request=req),
+                                    body=None)
+        b = self._backend("openai", Ledger("test-model"), ScriptedOpenAI(fail_after=0, error=err))
+        with self.assertRaises(openai.RateLimitError):
+            b.preflight()
+
+    def test_finished_runs_are_reused_only_when_identical(self):
+        from fawcl.backends import MockBackend
+        from fawcl.runner import finished_run, run_config
+        cfg = RunConfig(**self.CFG, settings=LoopSettings(k_validate=1))
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "r"
+            ledger = Ledger("mock")
+            b = MockBackend(ledger, seed=0)
+            run_one("fawcl", 0, b, ledger, cfg, out)
+            self.assertIsNotNone(finished_run(out, run_config("fawcl", 0, b, ledger, cfg)))
+            self.assertIsNone(finished_run(out, run_config("fawcl", 1, b, ledger, cfg)))
+            other = RunConfig(**{**self.CFG, "n_train": 12}, settings=LoopSettings(k_validate=1))
+            self.assertIsNone(finished_run(out, run_config("fawcl", 0, b, ledger, other)))
+            cfgfile = json.loads((out / "config.json").read_text())
+            cfgfile["code"] = "older-code"
+            (out / "config.json").write_text(json.dumps(cfgfile))
+            self.assertIsNone(finished_run(out, run_config("fawcl", 0, b, ledger, cfg)))

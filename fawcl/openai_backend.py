@@ -41,6 +41,11 @@ class OpenAIBackend:
         self.max_completion_tokens = max_completion_tokens
         self.ledger = ledger
 
+    def preflight(self) -> None:
+        """One tiny call, so a missing key, unknown model or empty balance fails before any run starts."""
+        self.client.chat.completions.create(model=self.model, max_completion_tokens=5,
+                                            messages=[{"role": "user", "content": "Say ok"}])
+
     def settings(self) -> dict:
         return {"provider": self.provider, "model": self.model, "reasoning_effort": self.reasoning_effort,
                 "max_completion_tokens": self.max_completion_tokens, "prompt_caching": "automatic (provider)",
@@ -130,8 +135,9 @@ class OpenAIBackend:
         return self._json("learn:abstract", "lesson",
                           abstraction_prompt(task, trace, outcome, attribution, human_detail), _LESSON_SCHEMA)
 
-    def reflect(self, task, trace, outcome) -> str:
-        resp = self._create(messages=[{"role": "user", "content": reflection_prompt(task, trace, outcome)}])
+    def reflect(self, task, trace, outcome, human_detail=None) -> str:
+        resp = self._create(messages=[{"role": "user",
+                                       "content": reflection_prompt(task, trace, outcome, human_detail)}])
         self._usage("learn:reflect", resp.usage)
         msg = resp.choices[0].message
         if msg.refusal:

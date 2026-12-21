@@ -124,11 +124,12 @@ def abstraction_prompt(task: Task, trace: Trace, outcome: Outcome, attribution: 
         f"Task: {task.instruction}\n\n{basis}\n\n{_CATEGORY_HELP}")
 
 
-def reflection_prompt(task: Task, trace: Trace, outcome: Outcome) -> str:
+def reflection_prompt(task: Task, trace: Trace, outcome: Outcome, human_detail: str | None = None) -> str:
+    human = f"\n\nReviewer's explanation: {human_detail}" if human_detail else ""
     return (
         "You attempted the task below and it was judged a failure. In two to four sentences, "
         "reflect on what went wrong and what you will do differently next time on a similar task.\n\n"
-        f"Task: {task.instruction}\n\nYour trace:\n{render_trace(trace)}\n\nFeedback: {outcome.feedback}")
+        f"Task: {task.instruction}\n\nYour trace:\n{render_trace(trace)}\n\nFeedback: {outcome.feedback}{human}")
 
 
 def compare_prompt(candidate: dict, existing: list[Lesson]) -> str:
@@ -152,6 +153,11 @@ class ClaudeBackend:
         self.client = anthropic.Anthropic(max_retries=5)
         self.model, self.effort, self.learner_effort = model, effort, learner_effort
         self.ledger = ledger
+
+    def preflight(self) -> None:
+        """One tiny call, so missing credentials, an unknown model or an empty balance fail before any run."""
+        self.client.messages.create(model=self.model, max_tokens=64, output_config={"effort": "low"},
+                                    messages=[{"role": "user", "content": "Say ok"}])
 
     def settings(self) -> dict:
         return {"provider": self.provider, "model": self.model, "effort": self.effort,
@@ -217,10 +223,10 @@ class ClaudeBackend:
         return self._json("learn:abstract", abstraction_prompt(task, trace, outcome, attribution, human_detail),
                           _LESSON_SCHEMA)
 
-    def reflect(self, task, trace, outcome) -> str:
+    def reflect(self, task, trace, outcome, human_detail=None) -> str:
         resp = self.client.messages.create(
             model=self.model, max_tokens=16000,
-            messages=[{"role": "user", "content": reflection_prompt(task, trace, outcome)}],
+            messages=[{"role": "user", "content": reflection_prompt(task, trace, outcome, human_detail)}],
             output_config={"effort": self.learner_effort})
         self.ledger.add_usage("learn:reflect", resp.usage)
         if resp.stop_reason == "refusal":
@@ -489,11 +495,13 @@ class MockBackend:
         self.ledger.add("learn:abstract", input_tokens=900, output_tokens=120)
         if attribution:
             return self._lesson_for(attribution["category"], attribution["root_cause"], self.p_bad_lesson)
-        return self._lesson_for(self._category(outcome.feedback), outcome.feedback, self.p_bad_unattributed)
+        evidence = human_detail or outcome.feedback
+        return self._lesson_for(self._category(evidence), evidence, self.p_bad_unattributed)
 
-    def reflect(self, task, trace, outcome):
+    def reflect(self, task, trace, outcome, human_detail=None):
         self.ledger.add("learn:reflect", input_tokens=1400, output_tokens=150)
-        l = self._lesson_for(self._category(outcome.feedback), outcome.feedback, self.p_bad_unattributed)
+        evidence = human_detail or outcome.feedback
+        l = self._lesson_for(self._category(evidence), evidence, self.p_bad_unattributed)
         return f"I failed this task. Next time: {l['lesson']}"
 
     def compare(self, candidate, existing):

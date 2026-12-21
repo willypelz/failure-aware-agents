@@ -35,6 +35,13 @@ CONDITIONS: dict[str, Condition] = {
                            audit=False, human_review=False),
     "expel": Condition("expel", mode="expel", attribute=False, validate=False, consolidate=False,
                        retrieval="all", audit=False, human_review=False),
+    # Same adaptations, also given the reviewer's explanation (Outcome.detail) on every failure. That's
+    # more reviewer input than fawcl gets (only spec/intent, low-confidence and near-miss failures), so a
+    # fawcl win over these can't come from extra information.
+    "reflexion-review": Condition("reflexion-review", mode="reflexion", attribute=False, validate=False,
+                                  consolidate=False, audit=False, human_review=True),
+    "expel-review": Condition("expel-review", mode="expel", attribute=False, validate=False, consolidate=False,
+                              retrieval="all", audit=False, human_review=True),
     "fawcl": _FULL,
     "fawcl-no-attribute": replace(_FULL, name="fawcl-no-attribute", attribute=False),
     "fawcl-no-validate": replace(_FULL, name="fawcl-no-validate", validate=False),
@@ -102,14 +109,18 @@ class Learner:
     def learn(self, task: Task, trace, outcome: Outcome, lessons: list[Lesson], t: int, episode_id: str):
         if self.c.mode == "none" or not outcome.is_failure:          # Detect
             return
+        baseline_reviewer = None
+        if self.c.mode in ("reflexion", "expel") and self.c.human_review:
+            self.counts["human_reviews"] += 1                           # reviewer-informed baselines
+            baseline_reviewer = outcome.detail
         if self.c.mode == "reflexion":
-            text = self.backend.reflect(task, trace, outcome)
+            text = self.backend.reflect(task, trace, outcome, baseline_reviewer)
             self.counts["candidates"] += 1
             self._store(t, {"lesson": text, "applies_when": task.instruction, "category": "other"},
                         task, episode_id, None, "none", 1.0, {}, "core")
             return
 
-        attribution, source, reviewer = None, "none", None
+        attribution, source, reviewer = None, "none", baseline_reviewer
         if self.c.attribute:                                            # Attribute (§7)
             attribution = self.backend.attribute(task, trace, outcome, lessons, None)
             source = "trace"

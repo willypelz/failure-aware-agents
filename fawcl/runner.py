@@ -95,14 +95,44 @@ def _fatal_api_error(e: Exception) -> bool | None:
     return None
 
 
+# Files whose changes alter what a run does. A finished run is reused only if these are unchanged.
+_BEHAVIOR_FILES = ("env.py", "loop.py", "memory.py", "backends.py", "openai_backend.py", "runner.py")
+OUTPUT_FILES = ("config.json", "summary.json", "memory.json", "episodes.jsonl", "events.jsonl",
+                "episodic.jsonl", "validation.jsonl")
+
+
+def code_hash() -> str:
+    import hashlib
+    h = hashlib.sha256()
+    for name in _BEHAVIOR_FILES:
+        h.update(name.encode() + (Path(__file__).parent / name).read_bytes())
+    return h.hexdigest()[:16]
+
+
+def run_config(condition: str, seed: int, backend, ledger: Ledger, cfg: RunConfig) -> dict:
+    """What config.json records; two runs with equal configs are interchangeable."""
+    return json.loads(json.dumps(
+        {"condition": asdict(CONDITIONS[condition]), "seed": seed, "run": asdict(cfg), "model": ledger.model,
+         "backend": backend.settings() if hasattr(backend, "settings") else None, "code": code_hash()},
+        default=str))
+
+
+def finished_run(out_dir: Path, config: dict) -> dict | None:
+    """The summary of a complete run in out_dir with exactly this config, else None."""
+    try:
+        old_cfg = json.loads((out_dir / "config.json").read_text())
+        summary = json.loads((out_dir / "summary.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    return summary if summary.get("status") == "complete" and old_cfg == config else None
+
+
 def run_one(condition: str, seed: int, backend, ledger: Ledger, cfg: RunConfig, out_dir: Path) -> dict:
     cond = CONDITIONS[condition]
     out_dir.mkdir(parents=True, exist_ok=True)
-    for f in ("episodes.jsonl", "events.jsonl", "episodic.jsonl"):
+    for f in OUTPUT_FILES:                       # never mix files from an earlier run into this one
         (out_dir / f).unlink(missing_ok=True)
-    (out_dir / "config.json").write_text(json.dumps(
-        {"condition": asdict(cond), "seed": seed, "run": asdict(cfg), "model": ledger.model,
-         "backend": backend.settings() if hasattr(backend, "settings") else None}, indent=2, default=str))
+    (out_dir / "config.json").write_text(json.dumps(run_config(condition, seed, backend, ledger, cfg), indent=2))
 
     pools = build_pools(seed, cfg)
     mem = SemanticMemory()

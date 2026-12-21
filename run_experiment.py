@@ -27,13 +27,14 @@ from fawcl.envfile import load_env
 from fawcl.estimate import estimate
 from fawcl.ledger import PRICES, Ledger
 from fawcl.loop import CONDITIONS, LoopSettings
-from fawcl.runner import RunConfig, run_one
+from fawcl.runner import RunConfig, finished_run, run_config, run_one
 
 PRESETS = {
     "smoke": dict(conditions=["baseline", "fawcl"], seeds=[0],
                   cfg=RunConfig(n_train=15, eval_every=15, test_per_family=1, regress_per_family=1,
                                 val_per_family=3, audit_every=5)),
-    "pilot": dict(conditions=["baseline", "reflexion", "expel", "fawcl", "fawcl-no-validate"], seeds=[0, 1],
+    "pilot": dict(conditions=["baseline", "reflexion", "expel", "reflexion-review", "expel-review", "fawcl",
+                              "fawcl-no-validate"], seeds=[0, 1],
                   cfg=RunConfig(n_train=40, eval_every=20, test_per_family=2, regress_per_family=2,
                                 val_per_family=4, audit_every=10)),
     "full": dict(conditions=list(CONDITIONS), seeds=[0, 1, 2, 3, 4],
@@ -64,6 +65,8 @@ def main() -> int:
     ap.add_argument("--max-cost", type=float, default=float(env("MAX_COST")) if env("MAX_COST") else None, help="stop each run when its estimated spend passes this many USD")
     ap.add_argument("--total-budget", type=float, default=float(env("TOTAL_BUDGET")) if env("TOTAL_BUDGET") else None,
                     help="USD cap for this whole command, shared across every condition and seed")
+    ap.add_argument("--rerun", action="store_true",
+                    help="run again even if a complete run with the same settings and code already exists")
     ap.add_argument("--out", default="runs")
     ap.add_argument("--estimate", action="store_true", help="print planned episode counts and a rough cost; no API calls")
     a = ap.parse_args()
@@ -113,8 +116,24 @@ def main() -> int:
         return 0
 
     out = Path(a.out) / (a.backend if a.backend == "mock" else model.replace("/", "_"))
+    def make_backend(ledger, seed):
+        if a.backend == "mock":
+            from fawcl.backends import MockBackend
+            return MockBackend(ledger, seed=seed)
+        if a.backend == "openai":
+            from fawcl.openai_backend import OpenAIBackend
+            return OpenAIBackend(ledger, model=model, reasoning_effort=a.reasoning_effort)
+        from fawcl.backends import ClaudeBackend
+        return ClaudeBackend(ledger, model=model, effort=a.effort, learner_effort=a.effort)
+
     if a.backend == "mock":
         print("MOCK BACKEND: tests the pipeline only. Results are not evidence for any claim.\n")
+    else:
+        try:                                   # fail before creating any run folder
+            make_backend(Ledger(model, None, prices), 0).preflight()
+        except Exception as e:                 # noqa: BLE001 - report any API or credential problem plainly
+            print(f"Pre-flight call to {model} failed, so nothing was run:\n  {type(e).__name__}: {e}")
+            return 2
     rows, spent = [], 0.0
     for seed in seeds:
         for c in conditions:
@@ -126,16 +145,25 @@ def main() -> int:
                     continue
                 cap = remaining if cap is None else min(cap, remaining)
             ledger = Ledger(model, cap, prices)
-            if a.backend == "mock":
-                from fawcl.backends import MockBackend
-                backend = MockBackend(ledger, seed=seed)
-            elif a.backend == "openai":
-                from fawcl.openai_backend import OpenAIBackend
-                backend = OpenAIBackend(ledger, model=model, reasoning_effort=a.reasoning_effort)
-            else:
-                from fawcl.backends import ClaudeBackend
-                backend = ClaudeBackend(ledger, model=model, effort=a.effort, learner_effort=a.effort)
-            s = run_one(c, seed, backend, ledger, cfg, out / c / f"seed{seed}")
+            backend = make_backend(ledger, seed)
+            run_dir = out / c / f"seed{seed}"
+            reused = None if a.rerun else finished_run(run_dir, run_config(c, seed, backend, ledger, cfg))
+            if reused:
+                rows.append(reused)
+                print(f"{c:22} seed={seed}  already complete with these settings and code: reused, $0")
+                continue
+            if run_dir.exists() and any(run_dir.iterdir()):
+                # unfinished, or made with other settings or code: keep it, but out of the results
+                import time as _t
+                base = out / "superseded" / f"{c}-seed{seed}-{_t.strftime('%Y%m%d-%H%M%S')}"
+                dest, k = base, 1
+                while dest.exists():                     # two moves in the same second
+                    k += 1
+                    dest = base.with_name(f"{base.name}-{k}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                run_dir.rename(dest)
+                print(f"{c:22} seed={seed}  earlier run moved to {dest}")
+            s = run_one(c, seed, backend, ledger, cfg, run_dir)
             rows.append(s)
             spent += s["cost"]["estimated_cost_usd"] if s["cost"]["estimated_cost_usd"] == s["cost"]["estimated_cost_usd"] else 0
             print(f"{c:22} seed={seed}  test {s['checkpoints'][0]['test_success']}->{s['final_test_success']}  "

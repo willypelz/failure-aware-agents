@@ -46,7 +46,7 @@ def measure(model: str, roots: list[Path]) -> Measured | None:
     seen = set()
     for root in roots:
         for f in Path(root).rglob("summary.json"):
-            if f.resolve() in seen or "invalid" in f.parts:
+            if f.resolve() in seen or {"invalid", "superseded"} & set(f.parts):
                 continue
             seen.add(f.resolve())
             try:
