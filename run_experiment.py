@@ -24,6 +24,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from fawcl.envfile import load_env
+from fawcl.estimate import estimate
 from fawcl.ledger import PRICES, Ledger
 from fawcl.loop import CONDITIONS, LoopSettings
 from fawcl.runner import RunConfig, run_one
@@ -39,32 +40,6 @@ PRESETS = {
                  cfg=RunConfig(n_train=100, eval_every=25, test_per_family=4, regress_per_family=3,
                                val_per_family=8, audit_every=10, drift_at=0.6)),
 }
-
-
-def estimate(conditions, seeds, cfg: RunConfig, model: str, prices: tuple | None) -> None:
-    """Upper-bound episode counts. Learning-layer episodes assume every trap task fails once."""
-    n_checkpoints = 2 + (cfg.n_train - 1) // cfg.eval_every
-    eval_eps = n_checkpoints * (5 * cfg.test_per_family + 3 * cfg.regress_per_family)
-    trap_tasks = cfg.n_train * (1 - cfg.control_share)
-    per_candidate = 2 * cfg.settings.k_validate + (1 if cfg.settings.counterfactual else 0)
-    print(f"{'condition':24} {'train':>6} {'eval':>6} {'valid.<=':>9} {'total<=':>8}")
-    total = 0
-    for c in conditions:
-        cond = CONDITIONS[c]
-        val = 0 if (cond.mode != "fawcl" or not cond.validate) else int(trap_tasks * per_candidate)
-        n = cfg.n_train + eval_eps + val
-        total += n * len(seeds)
-        print(f"{c:24} {cfg.n_train:6} {eval_eps:6} {val:9} {n:8}")
-    if prices is None:
-        print(f"\n{len(seeds)} seed(s): up to {total} agent episodes. No price known for {model}; "
-              "pass --price to get a cost estimate.")
-        return
-    pin, pout, pcache = prices
-    # rough: ~8 turns per episode, ~6k input tokens per turn of which ~70% cached, ~400 output tokens per turn
-    per_ep = 8 * (6000 * 0.3 * pin + 6000 * 0.7 * pcache + 400 * pout) / 1e6
-    print(f"\n{len(seeds)} seed(s): up to {total} agent episodes. Very rough cost on {model}: "
-          f"${total * per_ep:,.0f} (assumes ~${per_ep:.3f}/episode; the learning-layer calls add more).")
-    print("Run the smoke preset first and read summary.json's cost block to replace this guess with a measured one.")
 
 
 def main() -> int:
@@ -107,6 +82,8 @@ def main() -> int:
     if a.n_train:
         cfg = replace(cfg, n_train=a.n_train)
     if a.drift_at is not None:
+        if not 0 < a.drift_at < 1:
+            ap.error(f"--drift-at is a fraction of the training stream between 0 and 1 (e.g. 0.6), not {a.drift_at}")
         cfg = replace(cfg, drift_at=a.drift_at)
     if a.k_validate is not None:
         cfg.settings.k_validate = a.k_validate
@@ -130,8 +107,9 @@ def main() -> int:
         print(f"WARNING: no price for {model}; token counts are logged but cost is unknown and nothing caps spend.\n")
 
     if a.estimate:
-        estimate(conditions, seeds, cfg, model if model != "mock" else "claude-opus-5-5",
-                 prices if model != "mock" else PRICES["claude-opus-5-5"])
+        est_model = model if model != "mock" else "claude-opus-5-5"
+        estimate(conditions, seeds, cfg, est_model, prices if model != "mock" else PRICES[est_model],
+                 roots=[Path(a.out), Path(__file__).resolve().parent / "runs"])
         return 0
 
     out = Path(a.out) / (a.backend if a.backend == "mock" else model.replace("/", "_"))

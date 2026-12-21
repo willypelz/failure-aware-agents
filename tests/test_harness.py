@@ -132,6 +132,29 @@ class PromptTests(unittest.TestCase):
         self.assertIn("lock_resource", with_r)
 
 
+class EstimateTests(unittest.TestCase):
+    def test_estimate_uses_measured_tokens(self):
+        import contextlib, io
+        from fawcl.estimate import estimate, measure
+        from fawcl.runner import RunConfig
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d) / "m" / "baseline" / "seed0"
+            run.mkdir(parents=True)
+            (run / "summary.json").write_text(json.dumps({
+                "status": "complete", "n_episodes": 10, "train_failure_rate": 0.5,
+                "learner_counts": {"candidates": 0},
+                "cost": {"model": "m", "by_role": {"agent:train": {"input_tokens": 10000, "output_tokens": 1000,
+                                                                     "cache_read_tokens": 0}}}}))
+            m = measure("m", [Path(d)])
+            self.assertEqual(m.episode_by_cond["baseline"], {"input": 1000, "cached": 0, "output": 100})
+            self.assertIsNone(measure("other-model", [Path(d)]))
+            cfg = RunConfig(n_train=10, eval_every=10, test_per_family=1, regress_per_family=1)
+            with contextlib.redirect_stdout(io.StringIO()):
+                r = estimate(["baseline"], [0], cfg, "m", (1.0, 10.0, 0.1), [Path(d)])
+            # every episode costs 1000*1 + 100*10 = 2000 per million tokens = $0.002
+            self.assertAlmostEqual(r["cost"], r["episodes"] * 0.002, places=6)
+
+
 class ApiErrorTests(unittest.TestCase):
     def test_out_of_credit_is_fatal_but_rate_limit_is_not(self):
         import httpx2 as httpx, openai

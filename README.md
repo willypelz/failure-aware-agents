@@ -144,9 +144,17 @@ provider within a run. What can't be matched exactly is saved in each run's
 | Prompt caching | `cache_control` (automatic) | automatic |
 | Tool errors | `is_error: true` on the result | error text only (`E_PATH: ...`, `ENOENT: ...`) |
 
-Cost accounting counts cached input separately for both providers. The `--estimate` figures are very rough: about
-$15 for smoke, $150 for pilot, and about $3,000 for full on Opus. Replace them
-with the measured cost from a smoke run.
+Cost accounting counts cached input separately for both providers.
+
+`--estimate` prints the planned episodes and their cost without calling any
+API. It reads earlier completed runs of the same model under `runs/` (and
+`--out`) and uses their measured tokens per episode, per condition, their
+failure rates and their learning-layer tokens per lesson. It shows an expected
+cost and an upper bound that assumes every trap task fails once. On the
+gpt-4.1 pilot it estimated $5.71 against $5.56 actually spent. For a model with
+no earlier runs, it falls back to token counts measured on gpt-4.1 and says
+so. Models that think before answering, like Claude Opus 5.5, use many more
+output tokens, so run the smoke preset on them first and estimate again.
 
 ### The mock backend is not evidence
 
